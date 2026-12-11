@@ -86,6 +86,8 @@ never committed or printed.
 - Roadmap for deeper onchain integration: connect a Solana wallet (sign a nonce message — no funds,
   no transaction) and pull the wallet's Solana trades/PnL from the Analyst+ endpoints to produce
   per-wallet execution-quality reports against the backtest.
+- Roadmap for deeper history: `before_timestamp` pagination (6-month windows per call; the Analyst
+  tier reaches back to September 2021) and `aggregate` intervals (e.g. 15-minute OHLCV).
 
 ## Project layout
 
