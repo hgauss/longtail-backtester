@@ -46,90 +46,144 @@ def run_legacy(args, client: cg.Client) -> str:
     return report.render(res, meta, args, universe)
 
 
+_TIMEFRAME_CHAIN = ["day", "hour", "minute"]
+_BARS_PER_YEAR = {"day": 365.0, "hour": 24.0 * 365.0, "minute": 24.0 * 365.0 * 60.0}
+_MIN_BARS = 10
+
+
+def _pool_attrs(p: dict) -> dict:
+    return p.get("attributes", p) if isinstance(p, dict) else {}
+
+
+def _pool_dex(p: dict) -> str:
+    try:
+        return (((p.get("relationships") or {}).get("dex") or {}).get("data") or {}).get("id", "?")
+    except Exception:
+        return "?"
+
+
+def _pool_h24_volume(p: dict) -> float:
+    a = _pool_attrs(p)
+    try:
+        return float((a.get("volume_usd") or {}).get("h24", 0) or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _fetch_pool_bars(client: cg.Client, addr: str, args):
+    """Fetch OHLCV bars for a pool, escalating timeframe until enough bars exist.
+
+    The API returns newest-first; the engine needs ascending order.
+    Returns (timestamps_ms, prices, timeframe, bpy) or None if too young/empty.
+    """
+    pparams = None
+    if args.from_ts or args.to_ts:
+        pparams = {}
+        if args.from_ts:
+            pparams["from"] = args.from_ts
+        if args.to_ts:
+            pparams["to"] = args.to_ts
+    for tf in _TIMEFRAME_CHAIN:
+        try:
+            ohlcv = client.pool_ohlcv(addr, timeframe=tf, params=pparams)
+        except cg.CGError:
+            continue
+        d = ohlcv.get("data", ohlcv) if isinstance(ohlcv, dict) else ohlcv
+        attrs = d.get("attributes", {}) if isinstance(d, dict) else {}
+        rows = attrs.get("ohlcv_list") or []
+        if not rows and isinstance(d, list):
+            rows = d
+        if not rows:
+            return None
+        rows = sorted(rows, key=lambda r: r[0])
+        if len(rows) >= _MIN_BARS:
+            ts = [int(r[0]) * 1000 for r in rows]
+            px = [float(r[4]) for r in rows]  # close column
+            return ts, px, tf, _BARS_PER_YEAR.get(tf, 365.0)
+    return None
+
+
 def run_pro(args, client: cg.Client) -> str:
     if not client.api_key:
         raise cg.CGError("pro onchain tier needs COINGECKO_API_KEY (copy .env.example to .env).")
-    if args.list_pools:
-        pools = client.token_pools(args.mint)
-        return _render_pool_list(pools)
-    # universe: every pool CoinGecko returns for the mint — including dead ones
     pools = client.token_pools(args.mint)
     entries = pools.get("data", pools) if isinstance(pools, dict) else pools
     if not isinstance(entries, list) or not entries:
         raise cg.CGError(f"token_pools returned no pools for {args.mint}")
+    if args.list_pools:
+        return _render_pool_list(entries, args)
     per_pool = []
     dead = 0
     for p in entries:
-        addr = p.get("address") or p.get("id") or p.get("pool_address")
-        name = p.get("name") or addr
-        vol = p.get("volume_usd") or p.get("vol24h") or p.get("volume_24h") or 0
-        try:
-            vol = float(vol)
-        except (TypeError, ValueError):
-            vol = 0.0
+        a = _pool_attrs(p)
+        addr = a.get("address") or p.get("id")
+        name = a.get("name") or addr
+        vol = _pool_h24_volume(p)
         is_dead = vol < args.dead_volume_usd
         dead += int(is_dead)
-        try:
-            pparams = None
-            if args.from_ts or args.to_ts:
-                pparams = {}
-                if args.from_ts:
-                    pparams["from"] = args.from_ts
-                if args.to_ts:
-                    pparams["to"] = args.to_ts
-            ohlcv = client.pool_ohlcv(addr, timeframe="daily", params=pparams)
-            rows = ohlcv.get("data", []) if isinstance(ohlcv, dict) else ohlcv
-            ts = [r[0] for r in rows]
-            px = [float(r[4]) for r in rows]  # close column
-        except cg.CGError as e:
-            per_pool.append({"name": name, "addr": addr, "dead": is_dead, "error": str(e)[:120]})
+        bars = _fetch_pool_bars(client, addr, args)
+        if bars is None:
+            per_pool.append({"name": name, "addr": addr, "dead": is_dead, "error": "too young / no OHLCV"})
             continue
-        if len(px) < 10:
-            per_pool.append({"name": name, "addr": addr, "dead": is_dead, "error": "too few bars"})
-            continue
+        ts, px, tf, bpy = bars
         positions = strategies.build(args.strategy, px, lookback=args.lookback, entry_th=args.entry_th, exit_th=args.exit_th, sma=args.sma, band=args.band)
-        res = engine.run(ts, px, positions, initial=args.initial, fee_bps=args.fee_bps, slippage_bps=args.slippage_bps, bars_per_year=365.0)
-        per_pool.append({"name": name, "addr": addr, "dead": is_dead, "res": res})
+        try:
+            res = engine.run(ts, px, positions, initial=args.initial, fee_bps=args.fee_bps, slippage_bps=args.slippage_bps, bars_per_year=bpy)
+        except ValueError as e:
+            per_pool.append({"name": name, "addr": addr, "dead": is_dead, "error": str(e)[:80]})
+            continue
+        per_pool.append({"name": name, "addr": addr, "dead": is_dead, "tf": tf, "n_bars": len(px), "res": res})
     return _render_universe_report(args, client, per_pool, dead)
 
 
-def _render_pool_list(pools) -> str:
-    entries = pools.get("data", pools) if isinstance(pools, dict) else pools
-    L = [f"# Pools for token (universe preview) — {len(entries) if isinstance(entries, list) else '?'} pools", ""]
-    if isinstance(entries, list):
-        L.append("| Pool | DEX | Volume 24h (USD) | Dead? |")
-        L.append("|---|---|---|---|")
-        for p in entries[:60]:
-            vol = p.get("volume_usd") or p.get("vol24h") or p.get("volume_24h") or 0
-            L.append(f"| {p.get('name') or p.get('address') or p.get('id')} | {p.get('dex_name') or p.get('dex') or '?'} | {float(vol or 0):,.0f} | {'YES' if float(vol or 0) < 1000 else 'no'} |")
+def _render_pool_list(entries: list, args) -> str:
+    L = [f"# Pool universe preview — {len(entries)} pools for mint {args.mint[:12]}…", ""]
+    L.append("| Pool | DEX | 24h Volume (USD) | Created | Dead? |")
+    L.append("|---|---|---|---|---|")
+    for p in entries[:80]:
+        a = _pool_attrs(p)
+        vol = _pool_h24_volume(p)
+        L.append(
+            f"| {(a.get('name') or a.get('address') or '?')[:34]} | {_pool_dex(p)} | {vol:,.0f} | "
+            f"{(a.get('pool_created_at') or '?')[:10]} | {'YES' if vol < args.dead_volume_usd else 'no'} |"
+        )
+    L.append("")
+    L.append(f"Dead threshold: 24h volume < ${args.dead_volume_usd:,.0f}. Every pool listed is backtestable — no survivorship filter.")
     return "\n".join(L)
 
 
 def _render_universe_report(args, client, per_pool, dead) -> str:
     ok = [x for x in per_pool if "res" in x]
     now = _dt.datetime.now(_dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-    L = [f"# Long Tail Backtester — `{args.strategy}` across {len(per_pool)} Solana pools (mint {args.mint[:10]}…)", ""]
+    L = [f"# Long Tail Backtester — `{args.strategy}` across {len(per_pool)} Solana pools (mint {args.mint[:12]}…)", ""]
     L.append(f"*Generated {now} · v{__version__} · data tier: **{client.tier}** · dead/low-volume pools INCLUDED: **{dead}** (threshold ${args.dead_volume_usd:,.0f} 24h volume)*")
     L.append("")
     L.append("## Per-pool results (equal treatment, no survivorship filter)")
     L.append("")
-    L.append("| Pool | Dead? | Return | MaxDD | Sharpe | Trades | Win% |")
-    L.append("|---|---|---|---|---|---|---|")
+    L.append("| Pool | TF | Bars | Dead? | Return | MaxDD | Sharpe | Trades | Win% |")
+    L.append("|---|---|---|---|---|---|---|---|---|")
     for x in per_pool:
         if "res" in x:
             m = x["res"].metrics
-            L.append(f"| {x['name'][:34]} | {'YES' if x['dead'] else 'no'} | {m['total_return']*100:.2f}% | {m['max_drawdown']*100:.2f}% | {m['sharpe']:.2f} | {m['n_trades']} | {(m['win_rate'] or 0)*100:.0f}% |")
+            L.append(
+                f"| {x['name'][:30]} | {x['tf']} | {x['n_bars']} | {'YES' if x['dead'] else 'no'} | "
+                f"{m['total_return']*100:.2f}% | {m['max_drawdown']*100:.2f}% | {m['sharpe']:.2f} | {m['n_trades']} | {(m['win_rate'] or 0)*100:.0f}% |"
+            )
         else:
-            L.append(f"| {x['name'][:34]} | {'YES' if x['dead'] else 'no'} | — | — | — | — | error: {x.get('error','?')[:40]} |")
+            L.append(f"| {x['name'][:30]} | — | — | {'YES' if x['dead'] else 'no'} | — | — | — | — | {x.get('error','?')[:36]} |")
     L.append("")
     if ok:
         avg_ret = sum(x["res"].metrics["total_return"] for x in ok) / len(ok)
-        L.append(f"**Equal-weight mean return across {len(ok)} pools:** {avg_ret*100:.2f}%")
+        tot_trades = sum(x["res"].metrics["n_trades"] for x in ok)
+        L.append(f"**Equal-weight mean return across {len(ok)} backtestable pools:** {avg_ret*100:.2f}% · total trades: {tot_trades}")
+        L.append("")
+        L.append("*Every pool CoinGecko returns for the mint is included — young pools on hour/minute bars, dead pools if any — with no filtering. Strategies that look good only on survivors look different here.*")
     L.append("")
     L.append("## Assumptions")
     L.append("")
     L.append(f"- Costs: {args.fee_bps:.1f} bps fee + {args.slippage_bps:.1f} bps slippage per side; one-bar-delayed execution at close; 100% equity, long/flat.")
-    L.append(f"- Universe = every pool CoinGecko returns for the mint, dead pools included (no survivorship filter). Dead = 24h volume < ${args.dead_volume_usd:,.0f}.")
+    L.append(f"- Universe = every pool CoinGecko returns for the mint (dead included). Dead = 24h volume < ${args.dead_volume_usd:,.0f}.")
+    L.append("- Timeframe escalates day → hour → minute until ≥10 bars exist (young pools); bars/year annualized accordingly.")
     L.append("- Market data: CoinGecko API (attribution: brand.coingecko.com/resources/attribution-guide). Not financial advice.")
     return "\n".join(L)
 
